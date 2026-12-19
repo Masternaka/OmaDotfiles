@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=OmaDotfiles
+Comment=Manage Omarchy dotfiles with Git and symlinks
+Comment[fr]=Gérer vos dotfiles Omarchy avec Git et des liens symboliques
+Comment[da]=Administrér Omarchy-dotfiles med Git og symlinks
+Exec=omadotfiles
+Icon=omadotfiles
+Terminal=false
+Categories=System;Utility;
+StartupWMClass=omadotfiles
