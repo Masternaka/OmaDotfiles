@@ -2,7 +2,9 @@
 
 #include <QEventLoopLocker>
 #include <QFileSystemWatcher>
+#include <QHash>
 #include <QObject>
+#include <QSet>
 #include <QString>
 #include <QStringList>
 #include <QVariantList>
@@ -25,6 +27,8 @@ class Backend : public QObject {
     Q_PROPERTY(bool repoInitialized READ repoInitialized NOTIFY repoChanged)
     Q_PROPERTY(int dirtyCount READ dirtyCount NOTIFY repoChanged)
     Q_PROPERTY(int trackedCount READ trackedCount NOTIFY itemsChanged)
+    Q_PROPERTY(int selectedCount READ selectedCount NOTIFY itemsChanged)
+    Q_PROPERTY(int selectedDeployableCount READ selectedDeployableCount NOTIFY itemsChanged)
     Q_PROPERTY(bool busy READ busy NOTIFY busyChanged)
     Q_PROPERTY(QString statusMessage READ statusMessage NOTIFY statusChanged)
     Q_PROPERTY(bool statusError READ statusError NOTIFY statusChanged)
@@ -46,6 +50,8 @@ public:
     bool repoInitialized() const { return m_repoInitialized; }
     int dirtyCount() const { return m_dirtyCount; }
     int trackedCount() const { return m_trackedCount; }
+    int selectedCount() const { return m_selectedCount; }
+    int selectedDeployableCount() const { return m_selectedDeployableCount; }
     bool busy() const { return m_busy; }
     QString statusMessage() const { return m_statusMessage; }
     bool statusError() const { return m_statusError; }
@@ -54,7 +60,14 @@ public:
     Q_INVOKABLE void trackItem(const QString &relPath);
     Q_INVOKABLE void untrackItem(const QString &relPath);
     Q_INVOKABLE void deployItem(const QString &relPath);
+    Q_INVOKABLE void replaceLocalWithRepo(const QString &relPath);
+    Q_INVOKABLE void keepLocalItem(const QString &relPath);
     Q_INVOKABLE void deployAll();
+    Q_INVOKABLE void deploySelected();
+    Q_INVOKABLE void setItemSelected(const QString &relPath, bool selected);
+    Q_INVOKABLE void toggleItemSelected(const QString &relPath);
+    Q_INVOKABLE void selectAllItems();
+    Q_INVOKABLE void deselectAllItems();
     Q_INVOKABLE bool addCustomItem(const QString &inputPath);
     Q_INVOKABLE void removeCustomItem(const QString &relPath);
     Q_INVOKABLE void setRepoSettings(const QString &repoPath, const QString &remoteUrl);
@@ -91,8 +104,11 @@ private:
 
     QString normalizeRelPath(const QString &inputPath) const;
     QString homeFilePath(const QString &relPath) const;
+    QString repoRelPath(const QString &relPath) const;
     QString repoFilePath(const QString &relPath) const;
+    QHash<QString, QString> scanRepoEntries() const;
     QString itemStatus(const QString &relPath, const QSet<QString> &dirtyPaths) const;
+    void deployEntries(bool onlySelected);
     QStringList runGitSync(const QStringList &args, int *exitCode = nullptr) const;
     void runGitAsync(const QStringList &args,
                      const QString &successMessage,
@@ -112,10 +128,15 @@ private:
     bool m_repoInitialized = false;
     int m_dirtyCount = 0;
     int m_trackedCount = 0;
+    int m_selectedCount = 0;
+    int m_selectedDeployableCount = 0;
     bool m_busy = false;
     QString m_statusMessage;
     bool m_statusError = false;
     QStringList m_customItems;
+    QSet<QString> m_selectedItems;
+    bool m_hasSavedSelection = false;
+    QHash<QString, QString> m_repoRelPaths;
     QVariantList m_items;
     int m_selectedIndex = -1;
     QString m_diffText;

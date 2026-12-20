@@ -52,8 +52,13 @@ ApplicationWindow {
     Shortcut { sequence: "K"; enabled: !win.typing; onActivated: if (backend.selectedIndex > 0) backend.selectedIndex = backend.selectedIndex - 1 }
     Shortcut { sequence: "J"; enabled: !win.typing; onActivated: if (backend.selectedIndex + 1 < backend.items.length) backend.selectedIndex = backend.selectedIndex + 1 }
     Shortcut { sequence: "Space"; enabled: !win.typing && !backend.busy; onActivated: win.performPrimaryAction() }
+    Shortcut {
+        sequence: "X"
+        enabled: !win.typing && !backend.busy && backend.selectedItem.inRepo === true
+        onActivated: backend.toggleItemSelected(backend.selectedItem.relPath)
+    }
     Shortcut { sequence: "N"; enabled: !win.typing; onActivated: addDialog.open() }
-    Shortcut { sequence: "D"; enabled: !win.typing && !backend.busy; onActivated: backend.deployAll() }
+    Shortcut { sequence: "D"; enabled: !win.typing && !backend.busy && backend.selectedCount > 0; onActivated: backend.deploySelected() }
     Shortcut { sequence: "C"; enabled: !win.typing && !backend.busy && backend.dirtyCount > 0; onActivated: commitDialog.open() }
     Shortcut { sequence: "P"; enabled: !win.typing && !backend.busy; onActivated: backend.pushRepo() }
     Shortcut { sequence: "L"; enabled: !win.typing && !backend.busy; onActivated: backend.pullRepo() }
@@ -137,6 +142,40 @@ ApplicationWindow {
                         opacity: 0.4
                     }
 
+                    RowLayout {
+                        visible: backend.trackedCount > 0
+                        Layout.fillWidth: true
+                        spacing: 6
+
+                        Label {
+                            objectName: "selectionSummary"
+                            Layout.fillWidth: true
+                            textFormat: Text.PlainText
+                            text: qsTr("%1 / %2 selected").arg(backend.selectedCount).arg(backend.trackedCount)
+                            font.pixelSize: 12
+                            opacity: 0.75
+                            elide: Text.ElideRight
+                        }
+
+                        ToolButton {
+                            objectName: "selectAllButton"
+                            text: qsTr("All")
+                            font.pixelSize: 12
+                            enabled: !backend.busy && backend.selectedCount < backend.trackedCount
+                            Material.roundedScale: theme.radius
+                            onClicked: backend.selectAllItems()
+                        }
+
+                        ToolButton {
+                            objectName: "selectNoneButton"
+                            text: qsTr("None")
+                            font.pixelSize: 12
+                            enabled: !backend.busy && backend.selectedCount > 0
+                            Material.roundedScale: theme.radius
+                            onClicked: backend.deselectAllItems()
+                        }
+                    }
+
                     ListView {
                         id: list
                         objectName: "dotfilesList"
@@ -157,11 +196,31 @@ ApplicationWindow {
                                 ? (theme.colors.selection || theme.accent)
                                 : (rowHover.containsMouse ? Qt.alpha(theme.foreground, 0.06) : "transparent")
 
+                            MouseArea {
+                                id: rowHover
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                onClicked: backend.selectedIndex = index
+                            }
+
                             RowLayout {
                                 anchors.fill: parent
-                                anchors.leftMargin: 10
+                                anchors.leftMargin: modelData.inRepo ? 4 : 10
                                 anchors.rightMargin: 10
-                                spacing: 8
+                                spacing: 6
+
+                                CheckBox {
+                                    visible: modelData.inRepo === true
+                                    checked: modelData.selected === true
+                                    enabled: !backend.busy
+                                    padding: 0
+                                    implicitWidth: 28
+                                    implicitHeight: 28
+                                    onToggled: {
+                                        backend.selectedIndex = index
+                                        backend.setItemSelected(modelData.relPath, checked)
+                                    }
+                                }
 
                                 ColumnLayout {
                                     Layout.fillWidth: true
@@ -201,13 +260,6 @@ ApplicationWindow {
                                     }
                                 }
                             }
-
-                            MouseArea {
-                                id: rowHover
-                                anchors.fill: parent
-                                hoverEnabled: true
-                                onClicked: backend.selectedIndex = index
-                            }
                         }
                     }
 
@@ -224,12 +276,14 @@ ApplicationWindow {
                         }
 
                         Button {
-                            objectName: "deployAllButton"
+                            objectName: "deploySelectedButton"
                             Layout.fillWidth: true
-                            text: qsTr("Deploy all")
-                            enabled: !backend.busy && backend.trackedCount > 0
+                            text: backend.selectedDeployableCount > 0
+                                ? qsTr("Deploy selected (%1)").arg(backend.selectedDeployableCount)
+                                : qsTr("Deploy selected")
+                            enabled: !backend.busy && backend.selectedCount > 0
                             Material.roundedScale: theme.radius
-                            onClicked: backend.deployAll()
+                            onClicked: backend.deploySelected()
                         }
                     }
                 }
@@ -343,7 +397,6 @@ ApplicationWindow {
                             objectName: "primaryActionButton"
                             visible: backend.selectedItem.status === "untracked"
                                   || backend.selectedItem.status === "unlinked"
-                                  || backend.selectedItem.status === "conflict"
                             highlighted: true
                             enabled: !backend.busy
                             Material.roundedScale: theme.radius
@@ -351,9 +404,7 @@ ApplicationWindow {
                             contentItem: Label {
                                 text: backend.selectedItem.status === "untracked"
                                     ? qsTr("Track & Link")
-                                    : (backend.selectedItem.status === "conflict"
-                                        ? qsTr("Backup & Deploy")
-                                        : qsTr("Deploy"))
+                                    : qsTr("Deploy")
                                 color: theme.accentForeground
                                 horizontalAlignment: Text.AlignHCenter
                                 verticalAlignment: Text.AlignVCenter
@@ -376,6 +427,74 @@ ApplicationWindow {
                             text: qsTr("Remove")
                             Material.roundedScale: theme.radius
                             onClicked: backend.removeCustomItem(backend.selectedItem.relPath)
+                        }
+                    }
+
+                    // Conflict resolution options
+                    Rectangle {
+                        objectName: "conflictCard"
+                        visible: backend.selectedItem.status === "conflict"
+                        Layout.fillWidth: true
+                        implicitHeight: conflictColumn.implicitHeight + 20
+                        radius: theme.radius
+                        color: Qt.alpha(theme.colors.red || "#e06c75", 0.12)
+                        border.color: Qt.alpha(theme.colors.red || "#e06c75", 0.45)
+                        border.width: 1
+
+                        ColumnLayout {
+                            id: conflictColumn
+                            anchors.fill: parent
+                            anchors.margins: 10
+                            spacing: 8
+
+                            Label {
+                                Layout.fillWidth: true
+                                textFormat: Text.PlainText
+                                text: qsTr("Conflict: exists in both your repository and your home folder. Choose how to resolve it:")
+                                wrapMode: Text.Wrap
+                                font.pixelSize: 12
+                            }
+
+                            Flow {
+                                Layout.fillWidth: true
+                                spacing: 8
+
+                                Button {
+                                    objectName: "backupDeployButton"
+                                    highlighted: true
+                                    enabled: !backend.busy
+                                    Material.roundedScale: theme.radius
+                                    onClicked: backend.deployItem(backend.selectedItem.relPath)
+                                    ToolTip.visible: hovered
+                                    ToolTip.text: qsTr("Save a timestamped backup of your local copy and link the repository version")
+                                    contentItem: Label {
+                                        text: qsTr("Backup & Deploy")
+                                        color: theme.accentForeground
+                                        horizontalAlignment: Text.AlignHCenter
+                                        verticalAlignment: Text.AlignVCenter
+                                    }
+                                }
+
+                                Button {
+                                    objectName: "keepLocalButton"
+                                    text: qsTr("Keep local")
+                                    enabled: !backend.busy
+                                    Material.roundedScale: theme.radius
+                                    onClicked: backend.keepLocalItem(backend.selectedItem.relPath)
+                                    ToolTip.visible: hovered
+                                    ToolTip.text: qsTr("Copy your local version into the repository and link it")
+                                }
+
+                                Button {
+                                    objectName: "replaceLocalButton"
+                                    text: qsTr("Replace local")
+                                    enabled: !backend.busy
+                                    Material.roundedScale: theme.radius
+                                    onClicked: backend.replaceLocalWithRepo(backend.selectedItem.relPath)
+                                    ToolTip.visible: hovered
+                                    ToolTip.text: qsTr("Discard your local copy and link the repository version")
+                                }
+                            }
                         }
                     }
 
@@ -416,7 +535,7 @@ ApplicationWindow {
                                     if (status === "unlinked")
                                         return qsTr("Stored in your dotfiles repository, not linked in your home folder yet. Press Space or click Deploy to create the symlink.")
                                     if (status === "conflict")
-                                        return qsTr("Exists in both your repository and your home folder as separate files. Click Backup & Deploy to save a timestamped backup before linking.")
+                                        return qsTr("Both copies have identical contents, but are not symlinked yet. Choose an option above to link them.")
                                     if (status === "missing")
                                         return qsTr("Not found on this machine.")
                                     return qsTr("Select a dotfile on the left to inspect its status.")
@@ -648,11 +767,14 @@ ApplicationWindow {
                 Label { text: "Space"; opacity: 0.7 }
                 Label { text: qsTr("Track or deploy selected") }
 
+                Label { text: "X"; opacity: 0.7 }
+                Label { text: qsTr("Toggle config selection") }
+
                 Label { text: "N"; opacity: 0.7 }
                 Label { text: qsTr("Add custom path") }
 
                 Label { text: "D"; opacity: 0.7 }
-                Label { text: qsTr("Deploy all tracked dotfiles") }
+                Label { text: qsTr("Deploy selected dotfiles") }
 
                 Label { text: "C"; opacity: 0.7 }
                 Label { text: qsTr("Commit changes") }

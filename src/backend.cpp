@@ -116,6 +116,16 @@ void Backend::loadConfig() {
         if (!normalized.isEmpty() && !m_customItems.contains(normalized))
             m_customItems.append(normalized);
     }
+
+    m_selectedItems.clear();
+    m_hasSavedSelection = obj.contains("selectedItems");
+    if (m_hasSavedSelection) {
+        for (const QJsonValue &val : obj.value("selectedItems").toArray()) {
+            const QString normalized = normalizeRelPath(val.toString());
+            if (!normalized.isEmpty())
+                m_selectedItems.insert(normalized);
+        }
+    }
 }
 
 bool Backend::saveConfig() {
@@ -130,6 +140,15 @@ bool Backend::saveConfig() {
     for (const QString &item : m_customItems)
         custom.append(item);
     obj.insert("customItems", custom);
+
+    if (m_hasSavedSelection) {
+        QStringList sortedSelected(m_selectedItems.begin(), m_selectedItems.end());
+        sortedSelected.sort();
+        QJsonArray selected;
+        for (const QString &item : sortedSelected)
+            selected.append(item);
+        obj.insert("selectedItems", selected);
+    }
 
     QSaveFile file(QDir(m_configDir).filePath("config.json"));
     file.setDirectWriteFallback(false);
@@ -209,12 +228,77 @@ QString Backend::homeFilePath(const QString &relPath) const {
     return QDir(m_homeDir).filePath(relPath);
 }
 
+QString Backend::repoRelPath(const QString &relPath) const {
+    return m_repoRelPaths.value(relPath, relPath);
+}
+
 QString Backend::repoFilePath(const QString &relPath) const {
-    return QDir(m_repoPath).filePath(relPath);
+    return QDir(m_repoPath).filePath(repoRelPath(relPath));
+}
+
+QHash<QString, QString> Backend::scanRepoEntries() const {
+    QHash<QString, QString> discovered;
+    const QDir repoDir(m_repoPath);
+    if (!repoDir.exists())
+        return discovered;
+
+    auto isIgnoredDot = [](const QString &name) {
+        return name == ".git" || name == ".gitignore" || name == ".gitmodules"
+            || name == ".github" || name == ".DS_Store";
+    };
+
+    auto scanContainer = [&](const QDir &dir, const QString &prefix) {
+        const QFileInfoList entries = dir.entryInfoList(
+            QDir::AllEntries | QDir::Hidden | QDir::NoDotAndDotDot);
+        for (const QFileInfo &entry : entries) {
+            const QString name = entry.fileName();
+            if (isIgnoredDot(name))
+                continue;
+            if (name == ".config" && entry.isDir()) {
+                const QDir cfgDir(entry.filePath());
+                for (const QFileInfo &cfgEntry : cfgDir.entryInfoList(
+                         QDir::AllEntries | QDir::Hidden | QDir::NoDotAndDotDot)) {
+                    const QString cfgName = cfgEntry.fileName();
+                    if (cfgName == "omarchy" && cfgEntry.isDir()) {
+                        const QDir omarchyDir(cfgEntry.filePath());
+                        for (const QFileInfo &omEntry : omarchyDir.entryInfoList(
+                                 QDir::AllEntries | QDir::Hidden | QDir::NoDotAndDotDot)) {
+                            const QString rel = ".config/omarchy/" + omEntry.fileName();
+                            if (!discovered.contains(rel))
+                                discovered.insert(rel, prefix.isEmpty() ? rel : prefix + "/" + rel);
+                        }
+                    } else {
+                        const QString rel = ".config/" + cfgName;
+                        if (!discovered.contains(rel))
+                            discovered.insert(rel, prefix.isEmpty() ? rel : prefix + "/" + rel);
+                    }
+                }
+            } else if (name.startsWith('.')) {
+                if (!discovered.contains(name))
+                    discovered.insert(name, prefix.isEmpty() ? name : prefix + "/" + name);
+            }
+        }
+    };
+
+    // 1. Direct/flat entries at the repository root (.config/..., .bashrc, etc.).
+    scanContainer(repoDir, QString());
+
+    // 2. GNU Stow package folders (e.g. alacritty/.config/alacritty, zsh/.zshrc).
+    const QFileInfoList topDirs = repoDir.entryInfoList(
+        QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name);
+    for (const QFileInfo &pkg : topDirs) {
+        const QString pkgName = pkg.fileName();
+        if (pkgName.startsWith('.'))
+            continue;
+        scanContainer(QDir(pkg.filePath()), pkgName);
+    }
+
+    return discovered;
 }
 
 QString Backend::itemStatus(const QString &relPath, const QSet<QString> &dirtyPaths) const {
     const QString homePath = homeFilePath(relPath);
+    const QString rRel = repoRelPath(relPath);
     const QString repoPath = repoFilePath(relPath);
     const bool inRepo = pathExistsOrIsSymlink(repoPath);
     const bool inHome = pathExistsOrIsSymlink(homePath);
@@ -222,7 +306,7 @@ QString Backend::itemStatus(const QString &relPath, const QSet<QString> &dirtyPa
     if (inRepo) {
         if (isSymlinkTo(homePath, repoPath)) {
             for (const QString &dirty : dirtyPaths) {
-                if (dirty == relPath || dirty.startsWith(relPath + "/"))
+                if (dirty == rRel || dirty.startsWith(rRel + "/"))
                     return "modified";
             }
             return "linked";
@@ -331,19 +415,23 @@ void Backend::refresh() {
         }
     }
 
+    m_repoRelPaths = scanRepoEntries();
+
     QVariantList list;
     QSet<QString> seen;
 
     for (const Preset &preset : omarchyPresets()) {
         seen.insert(preset.relPath);
         const QString status = itemStatus(preset.relPath, dirtyPaths);
+        const bool inRepo = pathExistsOrIsSymlink(repoFilePath(preset.relPath));
         QVariantMap map;
         map.insert("name", preset.name);
         map.insert("relPath", preset.relPath);
+        map.insert("repoRelPath", repoRelPath(preset.relPath));
         map.insert("category", preset.category);
         map.insert("status", status);
         map.insert("custom", false);
-        map.insert("inRepo", pathExistsOrIsSymlink(repoFilePath(preset.relPath)));
+        map.insert("inRepo", inRepo);
         map.insert("homePath", homeFilePath(preset.relPath));
         map.insert("repoItemPath", repoFilePath(preset.relPath));
         list.append(map);
@@ -354,63 +442,57 @@ void Backend::refresh() {
             continue;
         seen.insert(relPath);
         const QString status = itemStatus(relPath, dirtyPaths);
+        const bool inRepo = pathExistsOrIsSymlink(repoFilePath(relPath));
         QVariantMap map;
         map.insert("name", QFileInfo(relPath).fileName());
         map.insert("relPath", relPath);
+        map.insert("repoRelPath", repoRelPath(relPath));
         map.insert("category", "Custom");
         map.insert("status", status);
         map.insert("custom", true);
-        map.insert("inRepo", pathExistsOrIsSymlink(repoFilePath(relPath)));
+        map.insert("inRepo", inRepo);
         map.insert("homePath", homeFilePath(relPath));
         map.insert("repoItemPath", repoFilePath(relPath));
         list.append(map);
     }
 
-    // Auto-discover existing dotfiles already present in a cloned repository.
-    if (QDir(m_repoPath).exists()) {
-        auto addDiscovered = [&](const QString &relPath) {
-            if (relPath.isEmpty() || seen.contains(relPath))
-                return;
-            seen.insert(relPath);
-            const QString status = itemStatus(relPath, dirtyPaths);
-            QVariantMap map;
-            map.insert("name", QFileInfo(relPath).fileName());
-            map.insert("relPath", relPath);
-            map.insert("category", "Repo");
-            map.insert("status", status);
-            map.insert("custom", false);
-            map.insert("inRepo", true);
-            map.insert("homePath", homeFilePath(relPath));
-            map.insert("repoItemPath", repoFilePath(relPath));
-            list.append(map);
-        };
+    // Auto-discover existing dotfiles already present in a flat or Stow repository.
+    QStringList discoveredKeys = m_repoRelPaths.keys();
+    discoveredKeys.sort();
+    for (const QString &relPath : discoveredKeys) {
+        if (relPath.isEmpty() || seen.contains(relPath))
+            continue;
+        seen.insert(relPath);
+        const QString status = itemStatus(relPath, dirtyPaths);
+        QVariantMap map;
+        map.insert("name", QFileInfo(relPath).fileName());
+        map.insert("relPath", relPath);
+        map.insert("repoRelPath", repoRelPath(relPath));
+        map.insert("category", "Repo");
+        map.insert("status", status);
+        map.insert("custom", false);
+        map.insert("inRepo", true);
+        map.insert("homePath", homeFilePath(relPath));
+        map.insert("repoItemPath", repoFilePath(relPath));
+        list.append(map);
+    }
 
-        const QDir repoDir(m_repoPath);
-        const QFileInfoList topEntries = repoDir.entryInfoList(
-            QDir::AllEntries | QDir::Hidden | QDir::NoDotAndDotDot);
-        for (const QFileInfo &entry : topEntries) {
-            const QString name = entry.fileName();
-            if (name == ".git" || name == ".gitignore" || name == "README.md" || name == "LICENSE")
-                continue;
-            if (name == ".config" && entry.isDir()) {
-                const QDir cfgDir(entry.filePath());
-                for (const QFileInfo &cfgEntry : cfgDir.entryInfoList(
-                         QDir::AllEntries | QDir::Hidden | QDir::NoDotAndDotDot)) {
-                    const QString cfgName = cfgEntry.fileName();
-                    if (cfgName == "omarchy" && cfgEntry.isDir()) {
-                        const QDir omarchyDir(cfgEntry.filePath());
-                        for (const QFileInfo &omEntry : omarchyDir.entryInfoList(
-                                 QDir::AllEntries | QDir::Hidden | QDir::NoDotAndDotDot)) {
-                            addDiscovered(".config/omarchy/" + omEntry.fileName());
-                        }
-                    } else {
-                        addDiscovered(".config/" + cfgName);
-                    }
-                }
-            } else if (name.startsWith('.')) {
-                addDiscovered(name);
-            }
+    if (!m_hasSavedSelection) {
+        m_selectedItems.clear();
+        for (const QVariant &v : list) {
+            const QVariantMap map = v.toMap();
+            const QString status = map.value("status").toString();
+            if (status == "linked" || status == "modified")
+                m_selectedItems.insert(map.value("relPath").toString());
         }
+    }
+
+    for (QVariant &v : list) {
+        QVariantMap map = v.toMap();
+        const bool inRepo = map.value("inRepo").toBool();
+        const QString relPath = map.value("relPath").toString();
+        map.insert("selected", inRepo && m_selectedItems.contains(relPath));
+        v = map;
     }
 
     std::stable_sort(list.begin(), list.end(), [](const QVariant &a, const QVariant &b) {
@@ -419,13 +501,24 @@ void Backend::refresh() {
     });
 
     int tracked = 0;
+    int selected = 0;
+    int selectedDeployable = 0;
     for (const QVariant &v : list) {
-        if (v.toMap().value("inRepo").toBool())
+        const QVariantMap map = v.toMap();
+        if (map.value("inRepo").toBool())
             ++tracked;
+        if (map.value("selected").toBool()) {
+            ++selected;
+            const QString status = map.value("status").toString();
+            if (status == "unlinked" || status == "conflict")
+                ++selectedDeployable;
+        }
     }
 
     m_items = list;
     m_trackedCount = tracked;
+    m_selectedCount = selected;
+    m_selectedDeployableCount = selectedDeployable;
 
     int nextIndex = m_items.isEmpty() ? -1 : 0;
     if (!previousRelPath.isEmpty()) {
@@ -468,13 +561,14 @@ void Backend::updateDiffForSelected() {
 
     if (!current.isEmpty()) {
         const QString relPath = current.value("relPath").toString();
+        const QString rRel = repoRelPath(relPath);
         const QString status = current.value("status").toString();
 
         if (m_repoInitialized && (status == "modified" || status == "linked")) {
             int code = 0;
-            const QStringList unstaged = runGitSync({"diff", "--", relPath}, &code);
-            const QStringList staged = runGitSync({"diff", "--cached", "--", relPath}, &code);
-            const QStringList untracked = runGitSync({"ls-files", "--others", "--exclude-standard", "--", relPath}, &code);
+            const QStringList unstaged = runGitSync({"diff", "--", rRel}, &code);
+            const QStringList staged = runGitSync({"diff", "--cached", "--", rRel}, &code);
+            const QStringList untracked = runGitSync({"ls-files", "--others", "--exclude-standard", "--", rRel}, &code);
 
             QStringList sections;
             if (!staged.isEmpty())
@@ -488,6 +582,16 @@ void Backend::updateDiffForSelected() {
                 sections << names.join('\n');
             }
             nextDiff = sections.join("\n\n");
+        } else if (status == "conflict") {
+            const QString rPath = repoFilePath(relPath);
+            const QString hPath = homeFilePath(relPath);
+            int code = 0;
+            const QStringList diffLines = runGitSync({"diff", "--no-index", "--", rPath, hPath}, &code);
+            if ((code == 0 || code == 1) && !diffLines.isEmpty()) {
+                nextDiff = diffLines.join('\n');
+                if (nextDiff.size() > 65536)
+                    nextDiff = nextDiff.left(65536) + "\n…";
+            }
         }
     }
 
@@ -541,6 +645,9 @@ void Backend::trackItem(const QString &relPath) {
     }
 
     removePathRecursive(tempBackup, nullptr);
+    m_selectedItems.insert(normalized);
+    m_hasSavedSelection = true;
+    saveConfig();
     setStatus(tr("Tracked and linked %1").arg(normalized), false);
     refresh();
 }
@@ -577,6 +684,9 @@ void Backend::untrackItem(const QString &relPath) {
         return;
     }
 
+    m_selectedItems.remove(normalized);
+    if (m_hasSavedSelection)
+        saveConfig();
     setStatus(tr("Untracked and restored %1").arg(normalized), false);
     refresh();
 }
@@ -622,6 +732,10 @@ void Backend::deployItem(const QString &relPath) {
         return;
     }
 
+    m_selectedItems.insert(normalized);
+    m_hasSavedSelection = true;
+    saveConfig();
+
     if (!backupPath.isEmpty())
         setStatus(tr("Deployed %1 (backup saved to %2)").arg(normalized, QFileInfo(backupPath).fileName()), false);
     else
@@ -629,12 +743,140 @@ void Backend::deployItem(const QString &relPath) {
     refresh();
 }
 
-void Backend::deployAll() {
+void Backend::replaceLocalWithRepo(const QString &relPath) {
+    const QString normalized = normalizeRelPath(relPath);
+    if (normalized.isEmpty())
+        return;
+
+    const QString homePath = homeFilePath(normalized);
+    const QString repoPath = repoFilePath(normalized);
+
+    if (!pathExistsOrIsSymlink(repoPath)) {
+        setStatus(tr("Not in repository: %1").arg(normalized), true);
+        return;
+    }
+    if (isSymlinkTo(homePath, repoPath)) {
+        setStatus(tr("Already linked: %1").arg(normalized), false);
+        return;
+    }
+
+    QString tempLocal;
+    if (pathExistsOrIsSymlink(homePath)) {
+        tempLocal = homePath + ".omadotfiles-tmp-" + timestampSuffix();
+        if (!QDir().rename(homePath, tempLocal)) {
+            setStatus(tr("Could not replace original path: %1").arg(homePath), true);
+            return;
+        }
+    }
+
+    const QString parentDir = QFileInfo(homePath).absolutePath();
+    if (!QDir().mkpath(parentDir)) {
+        if (!tempLocal.isEmpty())
+            QDir().rename(tempLocal, homePath);
+        setStatus(tr("Could not create parent folder: %1").arg(parentDir), true);
+        return;
+    }
+
+    if (!QFile::link(repoPath, homePath)) {
+        if (!tempLocal.isEmpty())
+            QDir().rename(tempLocal, homePath);
+        setStatus(tr("Could not create symlink: %1").arg(homePath), true);
+        return;
+    }
+
+    if (!tempLocal.isEmpty())
+        removePathRecursive(tempLocal, nullptr);
+
+    m_selectedItems.insert(normalized);
+    m_hasSavedSelection = true;
+    saveConfig();
+    setStatus(tr("Replaced local %1 with repository version").arg(normalized), false);
+    refresh();
+}
+
+void Backend::keepLocalItem(const QString &relPath) {
+    const QString normalized = normalizeRelPath(relPath);
+    if (normalized.isEmpty())
+        return;
+
+    const QString homePath = homeFilePath(normalized);
+    const QString repoPath = repoFilePath(normalized);
+
+    if (!pathExistsOrIsSymlink(homePath)) {
+        setStatus(tr("File does not exist: %1").arg(homePath), true);
+        return;
+    }
+    if (!pathExistsOrIsSymlink(repoPath)) {
+        setStatus(tr("Not in repository: %1").arg(normalized), true);
+        return;
+    }
+    if (isSymlinkTo(homePath, repoPath)) {
+        setStatus(tr("Already linked: %1").arg(normalized), false);
+        return;
+    }
+
+    const QString suffix = timestampSuffix();
+    const QString repoTmp = repoPath + ".omadotfiles-tmp-" + suffix;
+    QString err;
+    if (!copyPathRecursive(homePath, repoTmp, &err)) {
+        removePathRecursive(repoTmp, nullptr);
+        setStatus(tr("Copy failed: %1").arg(err), true);
+        return;
+    }
+
+    const QString repoOld = repoPath + ".omadotfiles-old-" + suffix;
+    if (!QDir().rename(repoPath, repoOld)) {
+        removePathRecursive(repoTmp, nullptr);
+        setStatus(tr("Could not update repository copy: %1").arg(repoPath), true);
+        return;
+    }
+
+    if (!QDir().rename(repoTmp, repoPath)) {
+        QDir().rename(repoOld, repoPath);
+        removePathRecursive(repoTmp, nullptr);
+        setStatus(tr("Could not update repository copy: %1").arg(repoPath), true);
+        return;
+    }
+
+    const QString homeTmp = homePath + ".omadotfiles-tmp-" + suffix;
+    if (!QDir().rename(homePath, homeTmp)) {
+        removePathRecursive(repoPath, nullptr);
+        QDir().rename(repoOld, repoPath);
+        setStatus(tr("Could not replace original path: %1").arg(homePath), true);
+        return;
+    }
+
+    if (!QFile::link(repoPath, homePath)) {
+        QDir().rename(homeTmp, homePath);
+        removePathRecursive(repoPath, nullptr);
+        QDir().rename(repoOld, repoPath);
+        setStatus(tr("Could not create symlink: %1").arg(homePath), true);
+        return;
+    }
+
+    removePathRecursive(homeTmp, nullptr);
+    removePathRecursive(repoOld, nullptr);
+
+    m_selectedItems.insert(normalized);
+    m_hasSavedSelection = true;
+    saveConfig();
+    setStatus(tr("Kept local version and linked %1").arg(normalized), false);
+    refresh();
+}
+
+void Backend::deployEntries(bool onlySelected) {
     int deployed = 0;
     int backedUp = 0;
+    int matched = 0;
 
     for (const QVariant &entry : m_items) {
         const QVariantMap map = entry.toMap();
+        if (!map.value("inRepo").toBool())
+            continue;
+        if (onlySelected && !map.value("selected").toBool())
+            continue;
+        ++matched;
+
         const QString status = map.value("status").toString();
         const QString relPath = map.value("relPath").toString();
         if (status != "unlinked" && status != "conflict")
@@ -658,13 +900,75 @@ void Backend::deployAll() {
         }
     }
 
-    if (deployed == 0) {
-        setStatus(tr("All tracked dotfiles are already linked."), false);
+    if (onlySelected && matched == 0) {
+        setStatus(tr("Select at least one config to deploy."), true);
+    } else if (deployed == 0) {
+        setStatus(onlySelected
+                      ? tr("All selected dotfiles are already linked.")
+                      : tr("All tracked dotfiles are already linked."),
+                  false);
     } else if (backedUp > 0) {
         setStatus(tr("Deployed %Ln dotfiles (%1 backed up)", "", deployed).arg(backedUp), false);
     } else {
         setStatus(tr("Deployed %Ln dotfiles", "", deployed), false);
     }
+    refresh();
+}
+
+void Backend::deployAll() {
+    deployEntries(false);
+}
+
+void Backend::deploySelected() {
+    deployEntries(true);
+}
+
+void Backend::setItemSelected(const QString &relPath, bool selected) {
+    const QString normalized = normalizeRelPath(relPath);
+    if (normalized.isEmpty())
+        return;
+
+    bool changed = false;
+    if (selected) {
+        if (!m_selectedItems.contains(normalized)) {
+            m_selectedItems.insert(normalized);
+            changed = true;
+        }
+    } else {
+        if (m_selectedItems.remove(normalized))
+            changed = true;
+    }
+
+    if (!m_hasSavedSelection || changed) {
+        m_hasSavedSelection = true;
+        saveConfig();
+        refresh();
+    }
+}
+
+void Backend::toggleItemSelected(const QString &relPath) {
+    const QString normalized = normalizeRelPath(relPath);
+    if (normalized.isEmpty())
+        return;
+    setItemSelected(normalized, !m_selectedItems.contains(normalized));
+}
+
+void Backend::selectAllItems() {
+    m_selectedItems.clear();
+    for (const QVariant &v : m_items) {
+        const QVariantMap map = v.toMap();
+        if (map.value("inRepo").toBool())
+            m_selectedItems.insert(map.value("relPath").toString());
+    }
+    m_hasSavedSelection = true;
+    saveConfig();
+    refresh();
+}
+
+void Backend::deselectAllItems() {
+    m_selectedItems.clear();
+    m_hasSavedSelection = true;
+    saveConfig();
     refresh();
 }
 
@@ -726,6 +1030,11 @@ void Backend::setRepoSettings(const QString &repoPath, const QString &remoteUrl)
     } else if (!repoSwitched && code == 0 && !existing.isEmpty()) {
         // Keep an already-cloned repository's origin remote when switching to it.
         runGitSync({"remote", "remove", "origin"}, &code);
+    }
+
+    if (repoSwitched) {
+        m_selectedItems.clear();
+        m_hasSavedSelection = false;
     }
 
     saveConfig();

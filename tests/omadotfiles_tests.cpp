@@ -233,6 +233,47 @@ private slots:
         QCOMPARE(backup.readAll(), QByteArray("local version\n"));
     }
 
+    void conflictShowsDiffAndSupportsKeepLocalAndReplaceLocal() {
+        QTemporaryDir homeDir, cfgDir;
+        QVERIFY(QDir(homeDir.path()).mkpath("dotfiles/.config/foot"));
+        QVERIFY(QDir(homeDir.path()).mkpath(".config/foot"));
+        QVERIFY(write(homeDir.filePath(".config/foot/foot.ini"), "font=local\n"));
+        QVERIFY(write(homeDir.filePath("dotfiles/.config/foot/foot.ini"), "font=repo\n"));
+
+        QVERIFY(write(homeDir.filePath(".bashrc"), "local bashrc\n"));
+        QVERIFY(write(homeDir.filePath("dotfiles/.bashrc"), "repo bashrc\n"));
+
+        Backend backend(homeDir.path(), cfgDir.path());
+
+        // Find .bashrc and verify conflict diff shows both versions.
+        int bashIdx = -1;
+        for (int i = 0; i < backend.items().size(); ++i) {
+            if (backend.items()[i].toMap().value("relPath").toString() == ".bashrc")
+                bashIdx = i;
+        }
+        QVERIFY(bashIdx >= 0);
+        backend.setSelectedIndex(bashIdx);
+        QCOMPARE(backend.selectedItem().value("status").toString(), QString("conflict"));
+        QVERIFY(backend.diffText().contains("-repo bashrc"));
+        QVERIFY(backend.diffText().contains("+local bashrc"));
+
+        // Keep local: copies local into repo and symlinks.
+        backend.keepLocalItem(".bashrc");
+        QVERIFY(QFileInfo(homeDir.filePath(".bashrc")).isSymLink());
+        QFile repoBash(homeDir.filePath("dotfiles/.bashrc"));
+        QVERIFY(repoBash.open(QIODevice::ReadOnly));
+        QCOMPARE(repoBash.readAll(), QByteArray("local bashrc\n"));
+
+        // Replace local: discards local copy without creating a .bak backup and symlinks repo.
+        backend.replaceLocalWithRepo(".config/foot");
+        QVERIFY(QFileInfo(homeDir.filePath(".config/foot")).isSymLink());
+        QFile footCfg(homeDir.filePath(".config/foot/foot.ini"));
+        QVERIFY(footCfg.open(QIODevice::ReadOnly));
+        QCOMPARE(footCfg.readAll(), QByteArray("font=repo\n"));
+        const QStringList backups = QDir(homeDir.filePath(".config")).entryList({"foot.bak.*"}, QDir::AllEntries | QDir::Hidden);
+        QVERIFY(backups.isEmpty());
+    }
+
     void customPathValidation() {
         QTemporaryDir homeDir, cfgDir;
         Backend backend(homeDir.path(), cfgDir.path());
@@ -286,6 +327,73 @@ private slots:
         backend.pickRepoFolder();
         QCOMPARE(spy.count(), 1);
         QCOMPARE(spy.takeFirst().at(0).toString(), chosenDir.path());
+    }
+
+    void stowRepoDiscoveryAndSelectiveDeploy() {
+        QTemporaryDir homeDir, cfgDir, stowRepo;
+        QVERIFY(QDir(stowRepo.path()).mkpath("ghostty/.config/ghostty"));
+        QVERIFY(write(stowRepo.filePath("ghostty/.config/ghostty/config"), "font-size = 12\n"));
+        QVERIFY(QDir(stowRepo.path()).mkpath("zed/.config/zed"));
+        QVERIFY(write(stowRepo.filePath("zed/.config/zed/settings.json"), "{}\n"));
+        QVERIFY(QDir(stowRepo.path()).mkpath("zsh"));
+        QVERIFY(write(stowRepo.filePath("zsh/.zshrc"), "# zsh\n"));
+
+        Backend backend(homeDir.path(), cfgDir.path());
+        backend.setRepoSettings(stowRepo.path(), "");
+
+        QCOMPARE(backend.trackedCount(), 3);
+        QCOMPARE(backend.selectedCount(), 0);
+
+        int ghosttyMatches = 0;
+        QString ghosttyRepoRel;
+        bool foundZed = false;
+        bool foundZsh = false;
+        for (const QVariant &v : backend.items()) {
+            const QVariantMap map = v.toMap();
+            const QString rel = map.value("relPath").toString();
+            if (rel == ".config/ghostty") {
+                ++ghosttyMatches;
+                ghosttyRepoRel = map.value("repoRelPath").toString();
+            } else if (rel == ".config/zed") {
+                foundZed = true;
+            } else if (rel == ".zshrc") {
+                foundZsh = true;
+            }
+        }
+        QCOMPARE(ghosttyMatches, 1);
+        QCOMPARE(ghosttyRepoRel, QString("ghostty/.config/ghostty"));
+        QVERIFY(foundZed);
+        QVERIFY(foundZsh);
+
+        // Select only ghostty and zed, leaving .zshrc unchecked.
+        backend.setItemSelected(".config/ghostty", true);
+        backend.setItemSelected(".config/zed", true);
+        QCOMPARE(backend.selectedCount(), 2);
+        QCOMPARE(backend.selectedDeployableCount(), 2);
+
+        backend.deploySelected();
+
+        QFileInfo ghosttyLink(homeDir.filePath(".config/ghostty"));
+        QVERIFY(ghosttyLink.isSymLink());
+        QCOMPARE(QFileInfo(ghosttyLink.symLinkTarget()).canonicalFilePath(),
+                 QFileInfo(stowRepo.filePath("ghostty/.config/ghostty")).canonicalFilePath());
+
+        QFileInfo zedLink(homeDir.filePath(".config/zed"));
+        QVERIFY(zedLink.isSymLink());
+        QCOMPARE(QFileInfo(zedLink.symLinkTarget()).canonicalFilePath(),
+                 QFileInfo(stowRepo.filePath("zed/.config/zed")).canonicalFilePath());
+
+        QVERIFY(!QFileInfo(homeDir.filePath(".zshrc")).exists());
+        QVERIFY(!QFileInfo(homeDir.filePath(".zshrc")).isSymLink());
+        QCOMPARE(backend.selectedDeployableCount(), 0);
+
+        // Selection persists across restarts.
+        Backend reloaded(homeDir.path(), cfgDir.path());
+        QCOMPARE(reloaded.selectedCount(), 2);
+        reloaded.selectAllItems();
+        QCOMPARE(reloaded.selectedCount(), 3);
+        reloaded.deselectAllItems();
+        QCOMPARE(reloaded.selectedCount(), 0);
     }
 
     void themeFallsBack() {
