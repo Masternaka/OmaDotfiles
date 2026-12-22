@@ -1,3 +1,5 @@
+![Overview](docs/overview.png)
+
 # OmaDotfiles
 
 Native Omarchy desktop application for managing dotfiles with a Git repository and Stow-style symlinks.
